@@ -46,15 +46,30 @@ func NewSyncedContextEnforcer(params ...interface{}) (*SyncedContextEnforcer, er
 
 // LoadPolicyCtx loads all policy rules from the storage with context and synchronization.
 func (e *SyncedContextEnforcer) LoadPolicyCtx(ctx context.Context) error {
-	e.m.RLock()
-	newModel, err := e.ctxEnforcer.loadPolicyFromAdapterCtx(ctx, e.model)
-	e.m.RUnlock()
-	if err != nil {
+	for {
+		e.m.RLock()
+		e.pairMu.RLock()
+		baseModel := e.model.Copy()
+		version := e.getPairVersion()
+		e.pairMu.RUnlock()
+		e.m.RUnlock()
+
+		newModel, err := e.ctxEnforcer.loadPolicyFromAdapterCtx(ctx, baseModel)
+		if err != nil {
+			return err
+		}
+
+		e.m.Lock()
+		if version != e.getPairVersion() {
+			e.m.Unlock()
+			continue
+		}
+		e.pairMu.Lock()
+		err = e.applyModifiedModel(newModel)
+		e.pairMu.Unlock()
+		e.m.Unlock()
 		return err
 	}
-	e.m.Lock()
-	defer e.m.Unlock()
-	return e.applyModifiedModel(newModel)
 }
 
 // LoadFilteredPolicyCtx loads all policy rules from the storage with context and filter with synchronization.

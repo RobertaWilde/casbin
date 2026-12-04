@@ -24,6 +24,7 @@ import (
 
 	"github.com/casbin/govaluate"
 
+	"github.com/casbin/casbin/v3/model"
 	"github.com/casbin/casbin/v3/persist"
 	"github.com/casbin/casbin/v3/rbac"
 )
@@ -138,6 +139,76 @@ func (e *SyncedEnforcer) LoadModel() error {
 	return e.Enforcer.LoadModel()
 }
 
+// LoadModelAndPolicy reloads the model and policy together with synchronization.
+func (e *SyncedEnforcer) LoadModelAndPolicy(params ...interface{}) error {
+	e.m.Lock()
+	defer e.m.Unlock()
+	return e.Enforcer.LoadModelAndPolicy(params...)
+}
+
+// LoadModelAndPolicyFromFile reloads a model and policy from files with synchronization.
+func (e *SyncedEnforcer) LoadModelAndPolicyFromFile(modelPath string, policyPath string) error {
+	e.m.Lock()
+	defer e.m.Unlock()
+	return e.Enforcer.LoadModelAndPolicyFromFile(modelPath, policyPath)
+}
+
+// LoadModelAndPolicyFromAdapter reloads a model from a file and a policy from an adapter with synchronization.
+func (e *SyncedEnforcer) LoadModelAndPolicyFromAdapter(modelPath string, adapter persist.Adapter) error {
+	e.m.Lock()
+	defer e.m.Unlock()
+	return e.Enforcer.LoadModelAndPolicyFromAdapter(modelPath, adapter)
+}
+
+// ReloadModelAndPolicy is an alias for LoadModelAndPolicy.
+func (e *SyncedEnforcer) ReloadModelAndPolicy(params ...interface{}) error {
+	e.m.Lock()
+	defer e.m.Unlock()
+	return e.Enforcer.LoadModelAndPolicy(params...)
+}
+
+// ReloadModelAndPolicyFromFile is an alias for LoadModelAndPolicyFromFile.
+func (e *SyncedEnforcer) ReloadModelAndPolicyFromFile(modelPath string, policyPath string) error {
+	e.m.Lock()
+	defer e.m.Unlock()
+	return e.Enforcer.LoadModelAndPolicyFromFile(modelPath, policyPath)
+}
+
+// ReloadModelAndPolicyFromAdapter is an alias for LoadModelAndPolicyFromAdapter.
+func (e *SyncedEnforcer) ReloadModelAndPolicyFromAdapter(modelPath string, adapter persist.Adapter) error {
+	e.m.Lock()
+	defer e.m.Unlock()
+	return e.Enforcer.LoadModelAndPolicyFromAdapter(modelPath, adapter)
+}
+
+// GetModel gets the current model with synchronization.
+func (e *SyncedEnforcer) GetModel() model.Model {
+	e.m.RLock()
+	defer e.m.RUnlock()
+	return e.Enforcer.GetModel()
+}
+
+// SetModel sets the current model with synchronization.
+func (e *SyncedEnforcer) SetModel(m model.Model) {
+	e.m.Lock()
+	defer e.m.Unlock()
+	e.Enforcer.SetModel(m)
+}
+
+// GetAdapter gets the current adapter with synchronization.
+func (e *SyncedEnforcer) GetAdapter() persist.Adapter {
+	e.m.RLock()
+	defer e.m.RUnlock()
+	return e.Enforcer.GetAdapter()
+}
+
+// SetAdapter sets the current adapter with synchronization.
+func (e *SyncedEnforcer) SetAdapter(adapter persist.Adapter) {
+	e.m.Lock()
+	defer e.m.Unlock()
+	e.Enforcer.SetAdapter(adapter)
+}
+
 // ClearPolicy clears all policy.
 func (e *SyncedEnforcer) ClearPolicy() {
 	e.m.Lock()
@@ -147,19 +218,31 @@ func (e *SyncedEnforcer) ClearPolicy() {
 
 // LoadPolicy reloads the policy from file/database.
 func (e *SyncedEnforcer) LoadPolicy() error {
-	e.m.RLock()
-	newModel, err := e.loadPolicyFromAdapter(e.model)
-	e.m.RUnlock()
-	if err != nil {
+	for {
+		e.m.RLock()
+		e.pairMu.RLock()
+		baseModel := e.model.Copy()
+		adapter := e.adapter
+		version := e.getPairVersion()
+		e.pairMu.RUnlock()
+		e.m.RUnlock()
+
+		newModel, err := e.loadPolicyFromAdapterWith(baseModel, adapter)
+		if err != nil {
+			return err
+		}
+
+		e.m.Lock()
+		if version != e.getPairVersion() {
+			e.m.Unlock()
+			continue
+		}
+		e.pairMu.Lock()
+		err = e.applyModifiedModel(newModel)
+		e.pairMu.Unlock()
+		e.m.Unlock()
 		return err
 	}
-	e.m.Lock()
-	err = e.applyModifiedModel(newModel)
-	e.m.Unlock()
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 // LoadFilteredPolicy reloads a filtered policy from file/database.

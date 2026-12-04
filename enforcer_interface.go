@@ -38,6 +38,12 @@ type IEnforcer interface {
 	InitWithAdapter(modelPath string, adapter persist.Adapter) error
 	InitWithModelAndAdapter(m model.Model, adapter persist.Adapter) error
 	LoadModel() error
+	LoadModelAndPolicy(params ...interface{}) error
+	LoadModelAndPolicyFromFile(modelPath string, policyPath string) error
+	LoadModelAndPolicyFromAdapter(modelPath string, adapter persist.Adapter) error
+	ReloadModelAndPolicy(params ...interface{}) error
+	ReloadModelAndPolicyFromFile(modelPath string, policyPath string) error
+	ReloadModelAndPolicyFromAdapter(modelPath string, adapter persist.Adapter) error
 	GetModel() model.Model
 	SetModel(m model.Model)
 	GetAdapter() persist.Adapter

@@ -57,6 +57,9 @@ func NewContextEnforcer(params ...interface{}) (IEnforcerContext, error) {
 
 // LoadPolicyCtx loads all policy rules from the storage with context.
 func (e *ContextEnforcer) LoadPolicyCtx(ctx context.Context) error {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+
 	newModel, err := e.loadPolicyFromAdapterCtx(ctx, e.model)
 	if err != nil {
 		return err
@@ -76,11 +79,19 @@ func (e *ContextEnforcer) loadPolicyFromAdapterCtx(ctx context.Context, baseMode
 		return nil, err
 	}
 
+	if err := validateLoadedPolicy(newModel); err != nil {
+		return nil, err
+	}
+
 	if err := newModel.SortPoliciesBySubjectHierarchy(); err != nil {
 		return nil, err
 	}
 
 	if err := newModel.SortPoliciesByPriority(); err != nil {
+		return nil, err
+	}
+
+	if err := newModel.ValidateConstraints(); err != nil {
 		return nil, err
 	}
 

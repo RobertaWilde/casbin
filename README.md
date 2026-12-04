@@ -183,6 +183,8 @@ Note: you can also initialize an enforcer with policy in DB instead of file, see
 
 Note: `Enforcer` is not safe for concurrent use. If the enforcer is shared by multiple goroutines (e.g., in a web server) and the policy can change at run-time (management API, watcher callback, periodic `LoadPolicy()`), use `casbin.NewSyncedEnforcer()` instead, or `casbin.NewSyncedContextEnforcer()` for the context-aware API. See [Production Deployment](https://casbin.apache.org/docs/production-deployment) for details.
 
+When the model and policy are changed together, reload them as one unit with `LoadModelAndPolicy()`. The new model, policy and role links are prepared first and then swapped atomically; if either load fails, the previous pair stays active. `LoadModel()` follows the same paired behavior so a reload cannot leave a new model attached to the old policy. Explicit sources are also supported, for example `LoadModelAndPolicyFromFile("new_model.conf", "new_policy.csv")`.
+
 2. Add an enforcement hook into your code right before the access happens:
 
     ```go

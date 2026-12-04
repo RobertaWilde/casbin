@@ -42,6 +42,10 @@ import (
 // Enforcer is the main interface for authorization enforcement and policy management.
 type Enforcer struct {
 	policyVersion uint64
+	// pairVersion changes whenever the active model/policy pair is replaced.
+	// It is kept next to policyVersion so both 64-bit counters stay aligned on 32-bit platforms.
+	pairVersion uint64
+	pairMu      sync.RWMutex
 
 	modelPath string
 	model     model.Model
@@ -178,6 +182,7 @@ func (e *Enforcer) InitWithAdapter(modelPath string, adapter persist.Adapter) er
 // InitWithModelAndAdapter initializes an enforcer with a model and a database adapter.
 func (e *Enforcer) InitWithModelAndAdapter(m model.Model, adapter persist.Adapter) error {
 	e.adapter = adapter
+	e.bumpPairVersion()
 
 	e.model = m
 	e.model.PrintModel()
@@ -220,45 +225,167 @@ func (e *Enforcer) initialize() {
 	}
 }
 
-// LoadModel reloads the model from the model CONF file.
-// Because the policy is attached to a model, so the policy is invalidated and needs to be reloaded by calling LoadPolicy().
+// LoadModel reloads the model from the model CONF file together with its policy.
+// The new model and policy are installed as a pair, so enforcement never observes a new
+// model with the previous policy (or the other way around).
 func (e *Enforcer) LoadModel() error {
-	var err error
-	e.model, err = model.NewModelFromFile(e.modelPath)
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+	return e.loadModelAndPolicy(e.modelPath, e.adapter)
+}
+
+// LoadModelAndPolicy reloads both the model and the policy from their configured sources.
+// The pair is prepared off to the side and swapped atomically under the enforcer's lock.
+//
+// With no arguments it uses the configured model path and adapter. It also accepts:
+//   - modelPath string
+//   - model model.Model
+//   - modelPath string, policyPath string
+//   - modelPath string, adapter persist.Adapter
+//   - model model.Model, adapter persist.Adapter
+func (e *Enforcer) LoadModelAndPolicy(params ...interface{}) error {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+
+	switch len(params) {
+	case 0:
+		return e.loadModelAndPolicy(e.modelPath, e.adapter)
+	case 1:
+		switch param := params[0].(type) {
+		case string:
+			return e.loadModelAndPolicy(param, e.adapter)
+		case model.Model:
+			if err := e.installModelAndPolicy(param, e.adapter); err != nil {
+				return err
+			}
+			e.modelPath = ""
+			return nil
+		default:
+			return errors.New("invalid parameters for LoadModelAndPolicy")
+		}
+	case 2:
+		switch param0 := params[0].(type) {
+		case string:
+			switch param1 := params[1].(type) {
+			case string:
+				return e.loadModelAndPolicy(param0, fileadapter.NewAdapter(param1))
+			case persist.Adapter:
+				return e.loadModelAndPolicy(param0, param1)
+			default:
+				return errors.New("invalid parameters for LoadModelAndPolicy")
+			}
+		case model.Model:
+			adapter, ok := params[1].(persist.Adapter)
+			if !ok {
+				return errors.New("invalid parameters for LoadModelAndPolicy")
+			}
+			if err := e.installModelAndPolicy(param0, adapter); err != nil {
+				return err
+			}
+			e.modelPath = ""
+			return nil
+		default:
+			return errors.New("invalid parameters for LoadModelAndPolicy")
+		}
+	default:
+		return errors.New("invalid parameters for LoadModelAndPolicy")
+	}
+}
+
+// LoadModelAndPolicyFromFile reloads a model and a policy from files as one unit.
+// The previous model, policy, adapter and model path are kept when either load fails.
+func (e *Enforcer) LoadModelAndPolicyFromFile(modelPath string, policyPath string) error {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+	return e.loadModelAndPolicy(modelPath, fileadapter.NewAdapter(policyPath))
+}
+
+// LoadModelAndPolicyFromAdapter reloads a model from a file and its policy from an adapter as one unit.
+// The previous model, policy, adapter and model path are kept when either load fails.
+func (e *Enforcer) LoadModelAndPolicyFromAdapter(modelPath string, adapter persist.Adapter) error {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+	return e.loadModelAndPolicy(modelPath, adapter)
+}
+
+// ReloadModelAndPolicy is an alias for LoadModelAndPolicy.
+func (e *Enforcer) ReloadModelAndPolicy(params ...interface{}) error {
+	return e.LoadModelAndPolicy(params...)
+}
+
+// ReloadModelAndPolicyFromFile is an alias for LoadModelAndPolicyFromFile.
+func (e *Enforcer) ReloadModelAndPolicyFromFile(modelPath string, policyPath string) error {
+	return e.LoadModelAndPolicyFromFile(modelPath, policyPath)
+}
+
+// ReloadModelAndPolicyFromAdapter is an alias for LoadModelAndPolicyFromAdapter.
+func (e *Enforcer) ReloadModelAndPolicyFromAdapter(modelPath string, adapter persist.Adapter) error {
+	return e.LoadModelAndPolicyFromAdapter(modelPath, adapter)
+}
+
+func (e *Enforcer) loadModelAndPolicy(modelPath string, adapter persist.Adapter) error {
+	m, err := model.NewModelFromFile(modelPath)
 	if err != nil {
 		return err
 	}
 
-	e.model.PrintModel()
-	e.fm = model.LoadFunctionMap()
+	if err := e.installModelAndPolicy(m, adapter); err != nil {
+		return err
+	}
+	e.modelPath = modelPath
+	return nil
+}
 
-	e.initialize()
+func (e *Enforcer) installModelAndPolicy(m model.Model, adapter persist.Adapter) error {
+	newModel, err := e.loadPolicyFromAdapterWith(m, adapter)
+	if err != nil {
+		return err
+	}
+
+	state, err := e.prepareModelState(newModel)
+	if err != nil {
+		return err
+	}
+
+	e.installModelState(state)
+	e.adapter = adapter
 
 	return nil
 }
 
 // GetModel gets the current model.
 func (e *Enforcer) GetModel() model.Model {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	return e.model
 }
 
 // SetModel sets the current model.
 func (e *Enforcer) SetModel(m model.Model) {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+
 	e.model = m
 	e.fm = model.LoadFunctionMap()
 	e.resetPolicyCaches()
+	e.bumpPairVersion()
 
 	e.initialize()
 }
 
 // GetAdapter gets the current adapter.
 func (e *Enforcer) GetAdapter() persist.Adapter {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	return e.adapter
 }
 
 // SetAdapter sets the current adapter.
 func (e *Enforcer) SetAdapter(adapter persist.Adapter) {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
 	e.adapter = adapter
+	e.bumpPairVersion()
 }
 
 // SetWatcher sets the current watcher.
@@ -393,6 +520,9 @@ func (e *Enforcer) clearRoleLinks() {
 
 // LoadPolicy reloads the policy from file/database.
 func (e *Enforcer) LoadPolicy() error {
+	e.pairMu.Lock()
+	defer e.pairMu.Unlock()
+
 	logEntry := e.onLogBeforeEventInLoadPolicy()
 
 	newModel, err := e.loadPolicyFromAdapter(e.model)
@@ -408,20 +538,24 @@ func (e *Enforcer) LoadPolicy() error {
 
 	e.onLogAfterEventInLoadPolicy(logEntry, newModel)
 
-	// Run detectors after all policy rules are loaded
-	err = e.RunDetections()
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
 func (e *Enforcer) loadPolicyFromAdapter(baseModel model.Model) (model.Model, error) {
+	return e.loadPolicyFromAdapterWith(baseModel, e.adapter)
+}
+
+func (e *Enforcer) loadPolicyFromAdapterWith(baseModel model.Model, adapter persist.Adapter) (model.Model, error) {
 	newModel := baseModel.Copy()
 	newModel.ClearPolicy()
 
-	if err := e.adapter.LoadPolicy(newModel); err != nil && err.Error() != "invalid file path, file path cannot be empty" {
+	if adapter != nil {
+		if err := adapter.LoadPolicy(newModel); err != nil && err.Error() != "invalid file path, file path cannot be empty" {
+			return nil, err
+		}
+	}
+
+	if err := validateLoadedPolicy(newModel); err != nil {
 		return nil, err
 	}
 
@@ -433,22 +567,43 @@ func (e *Enforcer) loadPolicyFromAdapter(baseModel model.Model) (model.Model, er
 		return nil, err
 	}
 
+	if err := newModel.ValidateConstraints(); err != nil {
+		return nil, err
+	}
+
 	return newModel, nil
 }
 
-func (e *Enforcer) applyModifiedModel(newModel model.Model) error {
-	var err error
-	needToRebuild := false
+func validateLoadedPolicy(m model.Model) error {
+	for ptype, assertion := range m["p"] {
+		for _, rule := range assertion.Policy {
+			if len(rule) != len(assertion.Tokens) {
+				return fmt.Errorf(
+					"invalid policy size for %s: expected %d, got %d, policy: %v",
+					ptype,
+					len(assertion.Tokens),
+					len(rule),
+					rule)
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Enforcer) applyModifiedModel(newModel model.Model) (err error) {
+	oldModel := e.model
+	rebuilt := false
 	defer func() {
 		if err != nil {
-			if e.autoBuildRoleLinks && needToRebuild {
-				_ = e.BuildRoleLinks()
+			if e.autoBuildRoleLinks && rebuilt {
+				_ = e.rebuildRoleLinks(oldModel)
+				_ = e.rebuildConditionalRoleLinks(oldModel)
 			}
 		}
 	}()
 
 	if e.autoBuildRoleLinks {
-		needToRebuild = true
+		rebuilt = true
 
 		if err := e.rebuildRoleLinks(newModel); err != nil {
 			return err
@@ -459,10 +614,66 @@ func (e *Enforcer) applyModifiedModel(newModel model.Model) error {
 		}
 	}
 
+	if err := e.RunDetections(); err != nil {
+		return err
+	}
+
 	e.model = newModel
 	e.resetPolicyCaches()
 	e.invalidateMatcherMap()
+	e.bumpPairVersion()
 	return nil
+}
+
+type modelState struct {
+	model     model.Model
+	fm        model.FunctionMap
+	rmMap     map[string]rbac.RoleManager
+	condRmMap map[string]rbac.ConditionalRoleManager
+}
+
+func (e *Enforcer) prepareModelState(m model.Model) (*modelState, error) {
+	candidate := &Enforcer{
+		model:              m,
+		fm:                 model.LoadFunctionMap(),
+		rmMap:              map[string]rbac.RoleManager{},
+		condRmMap:          map[string]rbac.ConditionalRoleManager{},
+		autoBuildRoleLinks: e.autoBuildRoleLinks,
+		detectors:          e.detectors,
+		gFunctionCache:     e.gFunctionCache,
+	}
+	candidate.initRmMap()
+
+	if candidate.autoBuildRoleLinks {
+		if err := candidate.rebuildRoleLinks(m); err != nil {
+			return nil, err
+		}
+
+		if err := candidate.rebuildConditionalRoleLinks(m); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := candidate.RunDetections(); err != nil {
+		return nil, err
+	}
+
+	return &modelState{
+		model:     m,
+		fm:        candidate.fm,
+		rmMap:     candidate.rmMap,
+		condRmMap: candidate.condRmMap,
+	}, nil
+}
+
+func (e *Enforcer) installModelState(state *modelState) {
+	e.model = state.model
+	e.fm = state.fm
+	e.rmMap = state.rmMap
+	e.condRmMap = state.condRmMap
+	e.resetPolicyCaches()
+	e.invalidateMatcherMap()
+	e.bumpPairVersion()
 }
 
 func (e *Enforcer) rebuildRoleLinks(newModel model.Model) error {
@@ -786,6 +997,14 @@ func (e *Enforcer) bumpPolicyVersion() {
 	atomic.AddUint64(&e.policyVersion, 1)
 }
 
+func (e *Enforcer) getPairVersion() uint64 {
+	return atomic.LoadUint64(&e.pairVersion)
+}
+
+func (e *Enforcer) bumpPairVersion() {
+	atomic.AddUint64(&e.pairVersion, 1)
+}
+
 // enforce use a custom matcher to decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (matcher, sub, obj, act), use model matcher by default when matcher is "".
 func (e *Enforcer) enforce(matcher string, explains *[]string, rvals ...interface{}) (ok bool, err error) { //nolint:funlen,cyclop,gocyclo // TODO: reduce function complexity
 	logEntry := e.onLogBeforeEventInEnforce(rvals)
@@ -1053,16 +1272,22 @@ func (e *Enforcer) getAndStoreMatcherExpression(hasEval bool, expString string, 
 
 // Enforce decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (sub, obj, act).
 func (e *Enforcer) Enforce(rvals ...interface{}) (bool, error) {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	return e.enforce("", nil, rvals...)
 }
 
 // EnforceWithMatcher use a custom matcher to decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (matcher, sub, obj, act), use model matcher by default when matcher is "".
 func (e *Enforcer) EnforceWithMatcher(matcher string, rvals ...interface{}) (bool, error) {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	return e.enforce(matcher, nil, rvals...)
 }
 
 // EnforceEx explain enforcement by informing matched rules.
 func (e *Enforcer) EnforceEx(rvals ...interface{}) (bool, []string, error) {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	explain := []string{}
 	result, err := e.enforce("", &explain, rvals...)
 	return result, explain, err
@@ -1070,6 +1295,8 @@ func (e *Enforcer) EnforceEx(rvals ...interface{}) (bool, []string, error) {
 
 // EnforceExWithMatcher use a custom matcher and explain enforcement by informing matched rules.
 func (e *Enforcer) EnforceExWithMatcher(matcher string, rvals ...interface{}) (bool, []string, error) {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	explain := []string{}
 	result, err := e.enforce(matcher, &explain, rvals...)
 	return result, explain, err
@@ -1077,6 +1304,8 @@ func (e *Enforcer) EnforceExWithMatcher(matcher string, rvals ...interface{}) (b
 
 // BatchEnforce enforce in batches.
 func (e *Enforcer) BatchEnforce(requests [][]interface{}) ([]bool, error) {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	var results []bool
 	for _, request := range requests {
 		result, err := e.enforce("", nil, request...)
@@ -1090,6 +1319,8 @@ func (e *Enforcer) BatchEnforce(requests [][]interface{}) ([]bool, error) {
 
 // BatchEnforceWithMatcher enforce with matcher in batches.
 func (e *Enforcer) BatchEnforceWithMatcher(matcher string, requests [][]interface{}) ([]bool, error) {
+	e.pairMu.RLock()
+	defer e.pairMu.RUnlock()
 	var results []bool
 	for _, request := range requests {
 		result, err := e.enforce(matcher, nil, request...)
