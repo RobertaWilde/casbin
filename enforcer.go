@@ -43,6 +43,7 @@ import (
 type Enforcer struct {
 	policyVersion uint64
 
+	policyMu  sync.RWMutex
 	modelPath string
 	model     model.Model
 	fm        model.FunctionMap
@@ -56,6 +57,7 @@ type Enforcer struct {
 	matcherMap    sync.Map
 	policyIndexes sync.Map
 	denyCache     sync.Map
+	rbacPlans     sync.Map
 	logger        log.Logger
 	detectors     []detector.Detector
 
@@ -66,6 +68,7 @@ type Enforcer struct {
 	autoNotifyDispatcher bool
 	acceptJsonRequest    bool
 	gFunctionCache       bool
+	rbacFastPathDisabled uint32
 
 	aiConfig AIConfig
 }
@@ -204,6 +207,8 @@ func (e *Enforcer) initialize() {
 	e.eft = effector.NewDefaultEffector()
 	e.watcher = nil
 	e.matcherMap = sync.Map{}
+	e.rbacPlans = sync.Map{}
+	atomic.StoreUint32(&e.rbacFastPathDisabled, 0)
 	e.bumpPolicyVersion()
 
 	e.enabled = true
@@ -298,18 +303,21 @@ func (e *Enforcer) GetNamedRoleManager(ptype string) rbac.RoleManager {
 // SetRoleManager sets the current role manager.
 func (e *Enforcer) SetRoleManager(rm rbac.RoleManager) {
 	e.invalidateMatcherMap()
+	atomic.StoreUint32(&e.rbacFastPathDisabled, 1)
 	e.rmMap["g"] = rm
 }
 
 // SetNamedRoleManager sets the role manager for the named policy.
 func (e *Enforcer) SetNamedRoleManager(ptype string, rm rbac.RoleManager) {
 	e.invalidateMatcherMap()
+	atomic.StoreUint32(&e.rbacFastPathDisabled, 1)
 	e.rmMap[ptype] = rm
 }
 
 // SetEffector sets the current effector.
 func (e *Enforcer) SetEffector(eft effector.Effector) {
 	e.eft = eft
+	e.invalidateMatcherMap()
 }
 
 // SetLogger sets the logger for the enforcer.
@@ -370,6 +378,8 @@ func (e *Enforcer) RunDetections() error {
 
 // ClearPolicy clears all policy.
 func (e *Enforcer) ClearPolicy() {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	e.invalidateMatcherMap()
 
 	if e.dispatcher != nil && e.autoNotifyDispatcher {
@@ -437,6 +447,8 @@ func (e *Enforcer) loadPolicyFromAdapter(baseModel model.Model) (model.Model, er
 }
 
 func (e *Enforcer) applyModifiedModel(newModel model.Model) error {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	var err error
 	needToRebuild := false
 	defer func() {
@@ -787,7 +799,7 @@ func (e *Enforcer) bumpPolicyVersion() {
 }
 
 // enforce use a custom matcher to decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (matcher, sub, obj, act), use model matcher by default when matcher is "".
-func (e *Enforcer) enforce(matcher string, explains *[]string, rvals ...interface{}) (ok bool, err error) { //nolint:funlen,cyclop,gocyclo // TODO: reduce function complexity
+func (e *Enforcer) enforce(matcher string, explains *[]string, decision *Decision, rvals ...interface{}) (ok bool, err error) { //nolint:funlen,cyclop,gocyclo // TODO: reduce function complexity
 	logEntry := e.onLogBeforeEventInEnforce(rvals)
 
 	defer func() {
@@ -799,6 +811,9 @@ func (e *Enforcer) enforce(matcher string, explains *[]string, rvals ...interfac
 		}
 		e.onLogAfterEventInEnforce(logEntry, ok)
 	}()
+
+	e.policyMu.RLock()
+	defer e.policyMu.RUnlock()
 
 	if !e.enabled {
 		return true, nil
@@ -867,13 +882,6 @@ func (e *Enforcer) enforce(matcher string, explains *[]string, rvals ...interfac
 		pTokens: pTokens,
 	}
 
-	hasEval := util.HasEval(expString)
-	var expression *govaluate.EvaluableExpression
-	expression, err = e.getAndStoreMatcherExpression(hasEval, expString, &parameters)
-	if err != nil {
-		return false, err
-	}
-
 	if len(e.model["r"][rType].Tokens) != len(rvals) {
 		return false, fmt.Errorf(
 			"invalid request size: expected %d, got %d, rvals: %v",
@@ -885,6 +893,39 @@ func (e *Enforcer) enforce(matcher string, explains *[]string, rvals ...interfac
 	policyLen := len(e.model["p"][pType].Policy)
 	matcherUsesPolicy := strings.Contains(expString, pType+"_")
 	effectExpr := e.effectiveEffectExpr(pType, pTokens, e.model["e"][eType].Value, policyLen, matcherUsesPolicy)
+
+	plan := e.getRBACPlan(rbacPlanKey{
+		rType:   rType,
+		pType:   pType,
+		eType:   eType,
+		matcher: expString,
+	}, expString, rType, pType, eType, pTokens, effectExpr, policyLen)
+	if plan.cycleErr != nil {
+		return false, plan.cycleErr
+	}
+	if plan.usable {
+		if plan.directCompatible(rvals) {
+			domain := ""
+			if plan.matcher.hasDomain {
+				domain = rvals[plan.matcher.requestDom].(string)
+			}
+			fastDecision, fastExplainIndex := plan.decide(rvals, domain)
+			if explains != nil && fastExplainIndex != -1 {
+				*explains = append([]string(nil), plan.rules[fastExplainIndex]...)
+			}
+			if decision != nil {
+				*decision = fastDecision
+			}
+			return fastDecision.Allowed, nil
+		}
+	}
+
+	hasEval := util.HasEval(expString)
+	var expression *govaluate.EvaluableExpression
+	expression, err = e.getAndStoreMatcherExpression(hasEval, expString, &parameters)
+	if err != nil {
+		return false, err
+	}
 
 	var bucketIDs []uint32
 	var requestBucket uint32
@@ -1010,6 +1051,16 @@ func (e *Enforcer) enforce(matcher string, explains *[]string, rvals ...interfac
 
 	// effect -> result
 	result := effect == effector.Allow
+	if decision != nil {
+		decision.Allowed = result
+		decision.Effect = rbacEffectName(effect)
+		if explainIndex != -1 && len(e.model["p"][pType].Policy) > explainIndex {
+			decision.Rule = append([]string(nil), e.model["p"][pType].Policy[explainIndex]...)
+			decision.Reason = fmt.Sprintf("%s rule matched", decision.Effect)
+		} else {
+			decision.Reason = fmt.Sprintf("no matching %s rule", decision.Effect)
+		}
+	}
 
 	return result, nil
 }
@@ -1053,25 +1104,25 @@ func (e *Enforcer) getAndStoreMatcherExpression(hasEval bool, expString string, 
 
 // Enforce decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (sub, obj, act).
 func (e *Enforcer) Enforce(rvals ...interface{}) (bool, error) {
-	return e.enforce("", nil, rvals...)
+	return e.enforce("", nil, nil, rvals...)
 }
 
 // EnforceWithMatcher use a custom matcher to decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (matcher, sub, obj, act), use model matcher by default when matcher is "".
 func (e *Enforcer) EnforceWithMatcher(matcher string, rvals ...interface{}) (bool, error) {
-	return e.enforce(matcher, nil, rvals...)
+	return e.enforce(matcher, nil, nil, rvals...)
 }
 
 // EnforceEx explain enforcement by informing matched rules.
 func (e *Enforcer) EnforceEx(rvals ...interface{}) (bool, []string, error) {
 	explain := []string{}
-	result, err := e.enforce("", &explain, rvals...)
+	result, err := e.enforce("", &explain, nil, rvals...)
 	return result, explain, err
 }
 
 // EnforceExWithMatcher use a custom matcher and explain enforcement by informing matched rules.
 func (e *Enforcer) EnforceExWithMatcher(matcher string, rvals ...interface{}) (bool, []string, error) {
 	explain := []string{}
-	result, err := e.enforce(matcher, &explain, rvals...)
+	result, err := e.enforce(matcher, &explain, nil, rvals...)
 	return result, explain, err
 }
 
@@ -1079,7 +1130,7 @@ func (e *Enforcer) EnforceExWithMatcher(matcher string, rvals ...interface{}) (b
 func (e *Enforcer) BatchEnforce(requests [][]interface{}) ([]bool, error) {
 	var results []bool
 	for _, request := range requests {
-		result, err := e.enforce("", nil, request...)
+		result, err := e.enforce("", nil, nil, request...)
 		if err != nil {
 			return results, err
 		}
@@ -1092,7 +1143,7 @@ func (e *Enforcer) BatchEnforce(requests [][]interface{}) ([]bool, error) {
 func (e *Enforcer) BatchEnforceWithMatcher(matcher string, requests [][]interface{}) ([]bool, error) {
 	var results []bool
 	for _, request := range requests {
-		result, err := e.enforce(matcher, nil, request...)
+		result, err := e.enforce(matcher, nil, nil, request...)
 		if err != nil {
 			return results, err
 		}
@@ -1105,6 +1156,8 @@ func (e *Enforcer) BatchEnforceWithMatcher(matcher string, requests [][]interfac
 func (e *Enforcer) AddNamedMatchingFunc(ptype, name string, fn rbac.MatchingFunc) bool {
 	if rm, ok := e.rmMap[ptype]; ok {
 		rm.AddMatchingFunc(name, fn)
+		atomic.StoreUint32(&e.rbacFastPathDisabled, 1)
+		e.bumpPolicyVersion()
 		return true
 	}
 	return false
@@ -1114,10 +1167,14 @@ func (e *Enforcer) AddNamedMatchingFunc(ptype, name string, fn rbac.MatchingFunc
 func (e *Enforcer) AddNamedDomainMatchingFunc(ptype, name string, fn rbac.MatchingFunc) bool {
 	if rm, ok := e.rmMap[ptype]; ok {
 		rm.AddDomainMatchingFunc(name, fn)
+		atomic.StoreUint32(&e.rbacFastPathDisabled, 1)
+		e.bumpPolicyVersion()
 		return true
 	}
 	if condRm, ok := e.condRmMap[ptype]; ok {
 		condRm.AddDomainMatchingFunc(name, fn)
+		atomic.StoreUint32(&e.rbacFastPathDisabled, 1)
+		e.bumpPolicyVersion()
 		return true
 	}
 	return false

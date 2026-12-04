@@ -218,6 +218,20 @@ func (e *SyncedEnforcer) EnforceExWithMatcher(matcher string, rvals ...interface
 	return e.Enforcer.EnforceExWithMatcher(matcher, rvals...)
 }
 
+// EnforceDecision decides the request and returns the winning rule and role path.
+func (e *SyncedEnforcer) EnforceDecision(rvals ...interface{}) (Decision, error) {
+	e.m.RLock()
+	defer e.m.RUnlock()
+	return e.Enforcer.EnforceDecision(rvals...)
+}
+
+// EnforceDecisionWithMatcher is EnforceDecision with a custom matcher.
+func (e *SyncedEnforcer) EnforceDecisionWithMatcher(matcher string, rvals ...interface{}) (Decision, error) {
+	e.m.RLock()
+	defer e.m.RUnlock()
+	return e.Enforcer.EnforceDecisionWithMatcher(matcher, rvals...)
+}
+
 // BatchEnforce enforce in batches.
 func (e *SyncedEnforcer) BatchEnforce(requests [][]interface{}) ([]bool, error) {
 	e.m.RLock()

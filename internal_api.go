@@ -46,6 +46,8 @@ func (e *Enforcer) validateConstraintsForGroupingPolicy() error {
 
 // addPolicy adds a rule to the current policy.
 func (e *Enforcer) addPolicyWithoutNotify(sec string, ptype string, rule []string) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if e.dispatcher != nil && e.autoNotifyDispatcher {
@@ -89,6 +91,8 @@ func (e *Enforcer) addPolicyWithoutNotify(sec string, ptype string, rule []strin
 // If autoRemoveRepeat == true, existing rules are automatically filtered
 // Otherwise, false is returned directly.
 func (e *Enforcer) addPoliciesWithoutNotify(sec string, ptype string, rules [][]string, autoRemoveRepeat bool) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if e.dispatcher != nil && e.autoNotifyDispatcher {
@@ -137,6 +141,8 @@ func (e *Enforcer) addPoliciesWithoutNotify(sec string, ptype string, rules [][]
 
 // removePolicy removes a rule from the current policy.
 func (e *Enforcer) removePolicyWithoutNotify(sec string, ptype string, rule []string) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if e.dispatcher != nil && e.autoNotifyDispatcher {
@@ -172,6 +178,8 @@ func (e *Enforcer) removePolicyWithoutNotify(sec string, ptype string, rule []st
 }
 
 func (e *Enforcer) updatePolicyWithoutNotify(sec string, ptype string, oldRule []string, newRule []string) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if e.dispatcher != nil && e.autoNotifyDispatcher {
@@ -210,6 +218,8 @@ func (e *Enforcer) updatePolicyWithoutNotify(sec string, ptype string, oldRule [
 }
 
 func (e *Enforcer) updatePoliciesWithoutNotify(sec string, ptype string, oldRules [][]string, newRules [][]string) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if len(newRules) != len(oldRules) {
@@ -254,6 +264,8 @@ func (e *Enforcer) updatePoliciesWithoutNotify(sec string, ptype string, oldRule
 
 // removePolicies removes rules from the current policy.
 func (e *Enforcer) removePoliciesWithoutNotify(sec string, ptype string, rules [][]string) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if hasPolicies, err := e.model.HasPolicies(sec, ptype, rules); !hasPolicies || err != nil {
@@ -293,6 +305,8 @@ func (e *Enforcer) removePoliciesWithoutNotify(sec string, ptype string, rules [
 
 // removeFilteredPolicy removes rules based on field filters from the current policy.
 func (e *Enforcer) removeFilteredPolicyWithoutNotify(sec string, ptype string, fieldIndex int, fieldValues []string) (bool, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	if len(fieldValues) == 0 {
@@ -332,6 +346,8 @@ func (e *Enforcer) removeFilteredPolicyWithoutNotify(sec string, ptype string, f
 }
 
 func (e *Enforcer) updateFilteredPoliciesWithoutNotify(sec string, ptype string, newRules [][]string, fieldIndex int, fieldValues ...string) ([][]string, error) {
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 	defer e.bumpPolicyVersion()
 
 	var (

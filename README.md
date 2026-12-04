@@ -117,6 +117,19 @@ It means:
 - alice can read data1
 - bob can write data2
 
+### Deterministic RBAC decisions
+
+For RBAC models that use `g(...)` together with exact request/policy field comparisons, Casbin expands the role inheritance links into a DAG before evaluation. Cycles are rejected before any policy is matched. With the deny-overrides effect, matching deny rules are evaluated first, so the result and its evidence do not depend on policy load order. After a deny or allow winner is found, the remaining inheritance candidates are pruned.
+
+`EnforceDecision` returns the same boolean decision as `Enforce`, plus the winning rule, the role inheritance path, and a human-readable reason:
+
+```go
+decision, err := e.EnforceDecision("alice", "data1", "read")
+// decision.Allowed, decision.Effect, decision.Rule, decision.RolePath, decision.Reason
+```
+
+Matchers that cannot be reduced to `g(...)` plus exact equality comparisons, resource-role functions, conditional role links, and role/domain matching functions keep using the original Casbin matcher and effector path.
+
 We also support multi-line mode by appending '\\'  in the end:
 
 ```ini

@@ -229,6 +229,11 @@ func (rm *RoleManagerImpl) Match(str string, pattern string) bool {
 	}
 }
 
+// HasMatchingFunc reports whether a role-name matching function is installed.
+func (rm *RoleManagerImpl) HasMatchingFunc() bool {
+	return rm.matchingFunc != nil
+}
+
 func (rm *RoleManagerImpl) rangeMatchingRoles(name string, isPattern bool, fn func(role *Role) bool) {
 	rm.allRoles.Range(func(key, value interface{}) bool {
 		name2 := key.(string)
@@ -641,6 +646,11 @@ func (dm *DomainManager) Match(str string, pattern string) bool {
 	} else {
 		return false
 	}
+}
+
+// HasMatchingFunc reports whether role-name or domain matching is enabled.
+func (dm *DomainManager) HasMatchingFunc() bool {
+	return dm.matchingFunc != nil || dm.domainMatchingFunc != nil
 }
 
 func (dm *DomainManager) rangeAffectedRoleManagers(domain string, fn func(domain2 string, rm *RoleManagerImpl)) {
