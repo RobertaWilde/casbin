@@ -395,168 +395,202 @@ func (e *Enforcer) updateFilteredPoliciesWithoutNotify(sec string, ptype string,
 
 // addPolicy adds a rule to the current policy.
 func (e *Enforcer) addPolicy(sec string, ptype string, rule []string) (bool, error) {
-	ok, err := e.logPolicyOperation(log.EventAddPolicy, sec, rule, func() (bool, error) {
-		return e.addPolicyWithoutNotify(sec, ptype, rule)
-	})
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationAdd, Section: sec, PolicyType: ptype, Rules: [][]string{rule},
+	}, func() (bool, error) {
+		ok, err := e.logPolicyOperation(log.EventAddPolicy, sec, rule, func() (bool, error) {
+			return e.addPolicyWithoutNotify(sec, ptype, rule)
+		})
 
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var notifyErr error
-		if watcher, isWatcherEx := e.watcher.(persist.WatcherEx); isWatcherEx {
-			notifyErr = watcher.UpdateForAddPolicy(sec, ptype, rule...)
-		} else {
-			notifyErr = e.watcher.Update()
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, notifyErr
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, isWatcherEx := e.watcher.(persist.WatcherEx); isWatcherEx {
+				notifyErr = watcher.UpdateForAddPolicy(sec, ptype, rule...)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 // addPolicies adds rules to the current policy.
 // If autoRemoveRepeat == true, existing rules are automatically filtered
 // Otherwise, false is returned directly.
 func (e *Enforcer) addPolicies(sec string, ptype string, rules [][]string, autoRemoveRepeat bool) (bool, error) {
-	ok, err := e.addPoliciesWithoutNotify(sec, ptype, rules, autoRemoveRepeat)
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var err error
-		if watcher, ok := e.watcher.(persist.WatcherEx); ok {
-			err = watcher.UpdateForAddPolicies(sec, ptype, rules...)
-		} else {
-			err = e.watcher.Update()
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationAdd, Section: sec, PolicyType: ptype, Rules: rules,
+	}, func() (bool, error) {
+		ok, err := e.addPoliciesWithoutNotify(sec, ptype, rules, autoRemoveRepeat)
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, err
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, ok := e.watcher.(persist.WatcherEx); ok {
+				notifyErr = watcher.UpdateForAddPolicies(sec, ptype, rules...)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 // removePolicy removes a rule from the current policy.
 func (e *Enforcer) removePolicy(sec string, ptype string, rule []string) (bool, error) {
-	ok, err := e.logPolicyOperation(log.EventRemovePolicy, sec, rule, func() (bool, error) {
-		return e.removePolicyWithoutNotify(sec, ptype, rule)
-	})
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationRemove, Section: sec, PolicyType: ptype, Rules: [][]string{rule},
+	}, func() (bool, error) {
+		ok, err := e.logPolicyOperation(log.EventRemovePolicy, sec, rule, func() (bool, error) {
+			return e.removePolicyWithoutNotify(sec, ptype, rule)
+		})
 
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var notifyErr error
-		if watcher, isWatcherEx := e.watcher.(persist.WatcherEx); isWatcherEx {
-			notifyErr = watcher.UpdateForRemovePolicy(sec, ptype, rule...)
-		} else {
-			notifyErr = e.watcher.Update()
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, notifyErr
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, isWatcherEx := e.watcher.(persist.WatcherEx); isWatcherEx {
+				notifyErr = watcher.UpdateForRemovePolicy(sec, ptype, rule...)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 func (e *Enforcer) updatePolicy(sec string, ptype string, oldRule []string, newRule []string) (bool, error) {
-	ok, err := e.updatePolicyWithoutNotify(sec, ptype, oldRule, newRule)
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var err error
-		if watcher, ok := e.watcher.(persist.UpdatableWatcher); ok {
-			err = watcher.UpdateForUpdatePolicy(sec, ptype, oldRule, newRule)
-		} else {
-			err = e.watcher.Update()
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationUpdate, Section: sec, PolicyType: ptype,
+		Rules: [][]string{newRule}, OldRules: [][]string{oldRule},
+	}, func() (bool, error) {
+		ok, err := e.updatePolicyWithoutNotify(sec, ptype, oldRule, newRule)
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, err
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, ok := e.watcher.(persist.UpdatableWatcher); ok {
+				notifyErr = watcher.UpdateForUpdatePolicy(sec, ptype, oldRule, newRule)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 func (e *Enforcer) updatePolicies(sec string, ptype string, oldRules [][]string, newRules [][]string) (bool, error) {
-	ok, err := e.updatePoliciesWithoutNotify(sec, ptype, oldRules, newRules)
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var err error
-		if watcher, ok := e.watcher.(persist.UpdatableWatcher); ok {
-			err = watcher.UpdateForUpdatePolicies(sec, ptype, oldRules, newRules)
-		} else {
-			err = e.watcher.Update()
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationUpdate, Section: sec, PolicyType: ptype,
+		Rules: newRules, OldRules: oldRules,
+	}, func() (bool, error) {
+		ok, err := e.updatePoliciesWithoutNotify(sec, ptype, oldRules, newRules)
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, err
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, ok := e.watcher.(persist.UpdatableWatcher); ok {
+				notifyErr = watcher.UpdateForUpdatePolicies(sec, ptype, oldRules, newRules)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 // removePolicies removes rules from the current policy.
 func (e *Enforcer) removePolicies(sec string, ptype string, rules [][]string) (bool, error) {
-	ok, err := e.removePoliciesWithoutNotify(sec, ptype, rules)
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var err error
-		if watcher, ok := e.watcher.(persist.WatcherEx); ok {
-			err = watcher.UpdateForRemovePolicies(sec, ptype, rules...)
-		} else {
-			err = e.watcher.Update()
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationRemove, Section: sec, PolicyType: ptype, Rules: rules,
+	}, func() (bool, error) {
+		ok, err := e.removePoliciesWithoutNotify(sec, ptype, rules)
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, err
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, ok := e.watcher.(persist.WatcherEx); ok {
+				notifyErr = watcher.UpdateForRemovePolicies(sec, ptype, rules...)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 // removeFilteredPolicy removes rules based on field filters from the current policy.
 func (e *Enforcer) removeFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues []string) (bool, error) {
-	ok, err := e.removeFilteredPolicyWithoutNotify(sec, ptype, fieldIndex, fieldValues)
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var err error
-		if watcher, ok := e.watcher.(persist.WatcherEx); ok {
-			err = watcher.UpdateForRemoveFilteredPolicy(sec, ptype, fieldIndex, fieldValues...)
-		} else {
-			err = e.watcher.Update()
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationRemove, Section: sec, PolicyType: ptype,
+	}, func() (bool, error) {
+		ok, err := e.removeFilteredPolicyWithoutNotify(sec, ptype, fieldIndex, fieldValues)
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, err
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, ok := e.watcher.(persist.WatcherEx); ok {
+				notifyErr = watcher.UpdateForRemoveFilteredPolicy(sec, ptype, fieldIndex, fieldValues...)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 func (e *Enforcer) updateFilteredPolicies(sec string, ptype string, newRules [][]string, fieldIndex int, fieldValues ...string) (bool, error) {
-	oldRules, err := e.updateFilteredPoliciesWithoutNotify(sec, ptype, newRules, fieldIndex, fieldValues...)
-	ok := len(oldRules) != 0
-	if !ok || err != nil {
-		return ok, err
-	}
-
-	if e.shouldNotify() {
-		var err error
-		if watcher, ok := e.watcher.(persist.UpdatableWatcher); ok {
-			err = watcher.UpdateForUpdatePolicies(sec, ptype, oldRules, newRules)
-		} else {
-			err = e.watcher.Update()
+	return e.withWriteLockFor(persist.PolicyOperation{
+		Type: persist.OperationUpdate, Section: sec, PolicyType: ptype, Rules: newRules,
+	}, func() (bool, error) {
+		oldRules, err := e.updateFilteredPoliciesWithoutNotify(sec, ptype, newRules, fieldIndex, fieldValues...)
+		ok := len(oldRules) != 0
+		if !ok || err != nil {
+			return ok, err
 		}
-		return true, err
-	}
 
-	return true, nil
+		if e.shouldNotify() {
+			var notifyErr error
+			if watcher, ok := e.watcher.(persist.UpdatableWatcher); ok {
+				notifyErr = watcher.UpdateForUpdatePolicies(sec, ptype, oldRules, newRules)
+			} else {
+				notifyErr = e.watcher.Update()
+			}
+			return true, notifyErr
+		}
+
+		return true, nil
+	})
 }
 
 func (e *Enforcer) GetFieldIndex(ptype string, field string) (int, error) {

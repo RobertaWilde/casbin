@@ -48,6 +48,17 @@ type Enforcer struct {
 	fm        model.FunctionMap
 	eft       effector.Effector
 
+	// stateLock serializes every policy-mutating code path (management API and
+	// transaction commits alike) and guards reads of the model. Transaction
+	// commits take the write lock for their whole critical section, so a commit
+	// can never interleave with another write or observe a half-updated model.
+	stateLock sync.RWMutex
+
+	// afterPolicyWrite runs while stateLock is held after every successful
+	// management-API write. It is wired up by the transactional enforcer to
+	// bump its optimistic version and record the write in the journal.
+	afterPolicyWrite func(operations []persist.PolicyOperation)
+
 	adapter       persist.Adapter
 	watcher       persist.Watcher
 	dispatcher    persist.Dispatcher
@@ -370,6 +381,9 @@ func (e *Enforcer) RunDetections() error {
 
 // ClearPolicy clears all policy.
 func (e *Enforcer) ClearPolicy() {
+	e.stateLock.Lock()
+	defer e.stateLock.Unlock()
+
 	e.invalidateMatcherMap()
 
 	if e.dispatcher != nil && e.autoNotifyDispatcher {
@@ -393,6 +407,9 @@ func (e *Enforcer) clearRoleLinks() {
 
 // LoadPolicy reloads the policy from file/database.
 func (e *Enforcer) LoadPolicy() error {
+	e.stateLock.Lock()
+	defer e.stateLock.Unlock()
+
 	logEntry := e.onLogBeforeEventInLoadPolicy()
 
 	newModel, err := e.loadPolicyFromAdapter(e.model)
@@ -537,6 +554,9 @@ func (e *Enforcer) loadFilteredPolicy(filter interface{}) error {
 
 // LoadFilteredPolicy reloads a filtered policy from file/database.
 func (e *Enforcer) LoadFilteredPolicy(filter interface{}) error {
+	e.stateLock.Lock()
+	defer e.stateLock.Unlock()
+
 	e.model.ClearPolicy()
 
 	return e.loadFilteredPolicy(filter)
@@ -544,6 +564,9 @@ func (e *Enforcer) LoadFilteredPolicy(filter interface{}) error {
 
 // LoadIncrementalFilteredPolicy append a filtered policy from file/database.
 func (e *Enforcer) LoadIncrementalFilteredPolicy(filter interface{}) error {
+	e.stateLock.Lock()
+	defer e.stateLock.Unlock()
+
 	return e.loadFilteredPolicy(filter)
 }
 

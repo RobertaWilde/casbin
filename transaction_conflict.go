@@ -24,14 +24,24 @@ import (
 	"github.com/casbin/casbin/v3/persist"
 )
 
-// ConflictError represents a transaction conflict error.
+// ConflictError now carries the identity of the winning write.
 type ConflictError struct {
 	Operation persist.PolicyOperation
 	Reason    string
+	// WinnerID is the ID of the transaction that committed the conflicting
+	// write first. It is empty when the winner was a non-transactional write.
+	WinnerID string
+	// WinnerVersion is the model version published by the winning write.
+	WinnerVersion int64
 }
 
 func (e *ConflictError) Error() string {
-	return fmt.Sprintf("transaction conflict: %s for operation %v", e.Reason, e.Operation)
+	if e.WinnerID != "" {
+		return fmt.Sprintf("transaction conflict: %s for operation %v (winning write: transaction %s at version %d)",
+			e.Reason, e.Operation, e.WinnerID, e.WinnerVersion)
+	}
+	return fmt.Sprintf("transaction conflict: %s for operation %v (winning write: non-transactional at version %d)",
+		e.Reason, e.Operation, e.WinnerVersion)
 }
 
 // ConflictDetector detects conflicts between transaction operations and current model state.
@@ -39,15 +49,27 @@ type ConflictDetector struct {
 	baseModel    model.Model               // Model snapshot when transaction started
 	currentModel model.Model               // Current model state
 	operations   []persist.PolicyOperation // Operations to be applied
+	winner       *WriteRecord              // The write that changed the model since the snapshot
 }
 
 // NewConflictDetector creates a new conflict detector instance.
-func NewConflictDetector(baseModel, currentModel model.Model, operations []persist.PolicyOperation) *ConflictDetector {
+func NewConflictDetector(baseModel, currentModel model.Model, operations []persist.PolicyOperation, winner *WriteRecord) *ConflictDetector {
 	return &ConflictDetector{
 		baseModel:    baseModel,
 		currentModel: currentModel,
 		operations:   operations,
+		winner:       winner,
 	}
+}
+
+// conflict builds a ConflictError annotated with the winning write.
+func (cd *ConflictDetector) conflict(op persist.PolicyOperation, reason string) *ConflictError {
+	err := &ConflictError{Operation: op, Reason: reason}
+	if cd.winner != nil {
+		err.WinnerID = cd.winner.TransactionID
+		err.WinnerVersion = cd.winner.CommitVersion
+	}
+	return err
 }
 
 // DetectConflicts checks for conflicts between the transaction operations and current model state.
@@ -57,9 +79,10 @@ func (cd *ConflictDetector) DetectConflicts() error {
 		var err error
 		switch op.Type {
 		case persist.OperationAdd:
-			// Add operations never conflict
+			// Adding is idempotent: a rule that now exists either already did
+			// (no-op) or was committed by another write to the same effect. It
+			// cannot produce a mixed state, so no conflict is raised here.
 			continue
-
 		case persist.OperationRemove:
 			err = cd.detectRemoveConflict(op)
 
@@ -92,10 +115,7 @@ func (cd *ConflictDetector) detectRemoveConflict(op persist.PolicyOperation) err
 			return err
 		}
 		if !currentHasPolicy {
-			return &ConflictError{
-				Operation: op,
-				Reason:    "policy has been removed by another transaction",
-			}
+			return cd.conflict(op, "policy has been removed by another transaction")
 		}
 	}
 	return nil
@@ -115,10 +135,7 @@ func (cd *ConflictDetector) detectUpdateConflict(op persist.PolicyOperation) err
 			return err
 		}
 		if !oldExists {
-			return &ConflictError{
-				Operation: op,
-				Reason:    "policy to be updated no longer exists",
-			}
+			return cd.conflict(op, "policy to be updated no longer exists")
 		}
 
 		// Check if new policy already exists
@@ -127,10 +144,17 @@ func (cd *ConflictDetector) detectUpdateConflict(op persist.PolicyOperation) err
 			return err
 		}
 		if newExists {
-			return &ConflictError{
-				Operation: op,
-				Reason:    "target policy already exists",
-			}
+			return cd.conflict(op, "target policy already exists")
+		}
+
+		// The rule must have existed in the base snapshot as well; otherwise it
+		// was inserted by another write and this update would overwrite it.
+		baseHasOld, err := cd.baseModel.HasPolicy(op.Section, op.PolicyType, oldRule)
+		if err != nil {
+			return err
+		}
+		if !baseHasOld {
+			return cd.conflict(op, "policy to be updated did not exist when the transaction started")
 		}
 	}
 	return nil

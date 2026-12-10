@@ -31,10 +31,10 @@ import (
 // TransactionalEnforcer extends Enforcer with transaction support.
 // It provides atomic policy operations through transactions.
 type TransactionalEnforcer struct {
-	*Enforcer                     // Embedded enforcer for all standard functionality
-	activeTransactions sync.Map   // Stores active transactions.
-	modelVersion       int64      // Model version number for optimistic locking.
-	commitLock         sync.Mutex // Protects commit and rollback operations.
+	*Enforcer                   // Embedded enforcer for all standard functionality
+	activeTransactions sync.Map // Stores active transactions.
+	modelVersion       int64    // Model version number for optimistic locking.
+	journal            *WriteJournal
 }
 
 // NewTransactionalEnforcer creates a new TransactionalEnforcer.
@@ -45,9 +45,34 @@ func NewTransactionalEnforcer(params ...interface{}) (*TransactionalEnforcer, er
 		return nil, err
 	}
 
-	return &TransactionalEnforcer{
+	te := &TransactionalEnforcer{
 		Enforcer: enforcer,
-	}, nil
+		journal:  NewWriteJournal(),
+	}
+
+	// Direct management-API writes go through the same optimistic-version and
+	// audit protocol as transaction commits, so they can never silently invalidate
+	// an open transaction without being detected.
+	enforcer.afterPolicyWrite = func(operations []persist.PolicyOperation) {
+		newVersion := atomic.AddInt64(&te.modelVersion, 1)
+		te.journal.Append(WriteRecord{
+			TransactionID: "",
+			BaseVersion:   newVersion - 1,
+			CommitVersion: newVersion,
+			Status:        WriteStatusCommitted,
+			Operations:    operations,
+			Reason:        "non-transactional management API write",
+		})
+	}
+
+	return te, nil
+}
+
+// Journal returns the write audit journal. Every committed, conflicted, failed
+// or rolled-back write leaves a record there, which lets operators trace a
+// mixed permission state back to the exact transaction that produced it.
+func (te *TransactionalEnforcer) Journal() *WriteJournal {
+	return te.journal
 }
 
 // BeginTransaction starts a new transaction.
@@ -65,8 +90,12 @@ func (te *TransactionalEnforcer) BeginTransaction(ctx context.Context) (*Transac
 		return nil, err
 	}
 
-	// Create transaction buffer with current model snapshot.
+	// Snapshot the model and version under the read lock so the transaction's
+	// base state can never be taken while a write is publishing a new model.
+	te.stateLock.RLock()
 	buffer := NewTransactionBuffer(te.model)
+	baseVersion := atomic.LoadInt64(&te.modelVersion)
+	te.stateLock.RUnlock()
 
 	tx := &Transaction{
 		id:          uuid.New().String(),
@@ -74,7 +103,7 @@ func (te *TransactionalEnforcer) BeginTransaction(ctx context.Context) (*Transac
 		buffer:      buffer,
 		txContext:   txContext,
 		ctx:         ctx,
-		baseVersion: atomic.LoadInt64(&te.modelVersion),
+		baseVersion: baseVersion,
 		startTime:   time.Now(),
 	}
 

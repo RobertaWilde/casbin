@@ -456,30 +456,33 @@ func (tx *Transaction) OperationCount() int {
 	return tx.buffer.OperationCount()
 }
 
-// tryLockWithTimeout attempts to acquire the lock within the specified timeout period.
-func tryLockWithTimeout(lock *sync.Mutex, startTime time.Time, maxWait time.Duration) bool {
-	// Calculate remaining wait time based on transaction start time.
-	remainingTime := maxWait - time.Since(startTime)
-	if remainingTime <= 0 {
-		return false
-	}
+// exclusiveLocker is the subset of sync.(RWM)utex used for write locks.
+type exclusiveLocker interface {
+	Lock()
+	Unlock()
+	TryLock() bool
+}
 
-	// Create a context with timeout for lock acquisition.
-	ctx, cancel := context.WithTimeout(context.Background(), remainingTime)
-	defer cancel()
+// tryLockWithTimeout attempts to acquire an exclusive lock, giving up once the
+// transaction's remaining deadline has elapsed. It polls TryLock instead of
+// spawning a blocked goroutine, so a timeout never leaves a goroutine waiting
+// forever and never leaves the lock unexpectedly acquired after the caller gave
+// up.
+func tryLockWithTimeout(lock exclusiveLocker, startTime time.Time, maxWait time.Duration) bool {
+	deadline := startTime.Add(maxWait)
+	for {
+		if lock.TryLock() {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
 
-	// Use channel for timeout control.
-	done := make(chan bool, 1)
-	go func() {
-		lock.Lock()
-		done <- true
-	}()
-
-	// Wait for either lock acquisition or timeout.
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
+		remaining := time.Until(deadline)
+		wait := 5 * time.Millisecond
+		if remaining < wait {
+			wait = remaining
+		}
+		time.Sleep(wait)
 	}
 }

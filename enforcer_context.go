@@ -89,12 +89,18 @@ func (e *ContextEnforcer) loadPolicyFromAdapterCtx(ctx context.Context, baseMode
 
 // LoadFilteredPolicyCtx loads all policy rules from the storage with context and filter.
 func (e *Enforcer) LoadFilteredPolicyCtx(ctx context.Context, filter interface{}) error {
+	e.stateLock.Lock()
+	defer e.stateLock.Unlock()
+
 	e.model.ClearPolicy()
 	return e.loadFilteredPolicyCtx(ctx, filter)
 }
 
 // LoadIncrementalFilteredPolicyCtx append a filtered policy from file/database with context.
 func (e *Enforcer) LoadIncrementalFilteredPolicyCtx(ctx context.Context, filter interface{}) error {
+	e.stateLock.Lock()
+	defer e.stateLock.Unlock()
+
 	return e.loadFilteredPolicyCtx(ctx, filter)
 }
 

@@ -25,16 +25,22 @@ import (
 )
 
 // Commit commits the transaction using a two-phase commit protocol.
-// Phase 1: Apply all operations to the database
-// Phase 2: Apply changes to the in-memory model and rebuild role links.
+// The whole critical section holds the enforcer's exclusive state lock, so a
+// commit is serialized against every other write and cannot observe or publish
+// a half-updated model. Phase 1 applies all operations to the database inside
+// the adapter transaction; phase 2 publishes the new in-memory model. Any
+// failure rolls both sides back, so the write is all-or-nothing.
 func (tx *Transaction) Commit() error {
-	// Try to acquire the commit lock with timeout.
-	if !tryLockWithTimeout(&tx.enforcer.commitLock, tx.startTime, defaultLockTimeout) {
+	// Try to acquire the shared state lock with timeout. Unlike a plain mutex
+	// the state lock supports concurrent readers, and TryLock avoids blocking a
+	// transaction past its deadline without leaking a blocked goroutine.
+	if !tryLockWithTimeout(&tx.enforcer.stateLock, tx.startTime, defaultLockTimeout) {
 		_ = tx.txContext.Rollback()
 		tx.enforcer.activeTransactions.Delete(tx.id)
+		tx.recordOutcome(WriteStatusFailed, 0, "transaction timeout: failed to acquire lock")
 		return errors.New("transaction timeout: failed to acquire lock")
 	}
-	defer tx.enforcer.commitLock.Unlock()
+	defer tx.enforcer.stateLock.Unlock()
 
 	tx.mutex.Lock()
 	defer tx.mutex.Unlock()
@@ -46,18 +52,22 @@ func (tx *Transaction) Commit() error {
 		return errors.New("transaction already rolled back")
 	}
 
-	// First check if model version has changed.
+	// Optimistic concurrency check: if the model changed after this
+	// transaction started, verify that none of its operations touch a rule that
+	// another write changed first. A conflict rejects the whole transaction.
 	currentVersion := atomic.LoadInt64(&tx.enforcer.modelVersion)
 	if currentVersion != tx.baseVersion {
-		// Model has been modified, need to check for conflicts.
+		winner, hasWinner := tx.enforcer.journal.LastCommittedAtOrBefore(currentVersion)
 		detector := NewConflictDetector(
 			tx.buffer.GetModelSnapshot(),
 			tx.enforcer.model,
 			tx.buffer.GetOperations(),
+			writerRecord(hasWinner, winner),
 		)
 		if err := detector.DetectConflicts(); err != nil {
 			_ = tx.txContext.Rollback()
 			tx.enforcer.activeTransactions.Delete(tx.id)
+			tx.recordOutcome(WriteStatusConflict, 0, err.Error())
 			return err
 		}
 	}
@@ -65,42 +75,91 @@ func (tx *Transaction) Commit() error {
 	// If no operations, just commit the database transaction and clear state.
 	if !tx.buffer.HasOperations() {
 		if err := tx.txContext.Commit(); err != nil {
+			tx.recordOutcome(WriteStatusFailed, 0, err.Error())
 			return err
 		}
 		tx.committed = true
 		tx.enforcer.activeTransactions.Delete(tx.id)
+		tx.recordOutcome(WriteStatusCommitted, currentVersion, "")
 		return nil
 	}
 
-	// Phase 1: Apply all buffered operations to the database
-	if err := tx.applyOperationsToDatabase(); err != nil {
-		// Rollback database transaction on failure.
+	// Build the new model before touching the database. It is derived from the
+	// current model, so changes committed while this transaction was open are
+	// preserved. If this step fails, nothing has been written anywhere yet.
+	newModel, err := tx.buffer.ApplyOperationsToModel(tx.enforcer.model)
+	if err != nil {
 		_ = tx.txContext.Rollback()
 		tx.enforcer.activeTransactions.Delete(tx.id)
+		tx.recordOutcome(WriteStatusFailed, 0, err.Error())
 		return err
 	}
 
-	// Commit database transaction.
+	// Phase 1: apply all buffered operations to the database inside the
+	// adapter transaction, then commit it.
+	if err := tx.applyOperationsToDatabase(); err != nil {
+		_ = tx.txContext.Rollback()
+		tx.enforcer.activeTransactions.Delete(tx.id)
+		tx.recordOutcome(WriteStatusFailed, 0, err.Error())
+		return err
+	}
+
 	if err := tx.txContext.Commit(); err != nil {
 		tx.enforcer.activeTransactions.Delete(tx.id)
+		tx.recordOutcome(WriteStatusFailed, 0, err.Error())
 		return err
 	}
 
-	// Phase 2: Apply changes to the in-memory model
-	if err := tx.applyOperationsToModel(); err != nil {
-		// At this point, database is committed but model update failed.
-		// This is a critical error that should not happen in normal circumstances.
+	// Phase 2: publish the new in-memory model. Keep a snapshot of the previous
+	// model so a failure here restores the exact pre-commit state instead of
+	// leaving a mixed model behind.
+	previousModel := tx.enforcer.model.Copy()
+	tx.enforcer.model = newModel
+	tx.enforcer.invalidateMatcherMap()
+
+	if err := tx.rebuildRoleLinksForCommit(); err != nil {
+		tx.enforcer.model = previousModel
+		tx.enforcer.invalidateMatcherMap()
+		if rebuildErr := tx.enforcer.BuildRoleLinks(); rebuildErr != nil {
+			return errors.New("critical error: model rollback failed after role link rebuild failure: " + err.Error() + "; " + rebuildErr.Error())
+		}
 		tx.enforcer.activeTransactions.Delete(tx.id)
-		return errors.New("critical error: database committed but model update failed: " + err.Error())
+		tx.recordOutcome(WriteStatusFailed, 0, err.Error())
+		return errors.New("transaction rolled back after model publish failure: " + err.Error())
 	}
 
-	// Increment model version number.
-	atomic.AddInt64(&tx.enforcer.modelVersion, 1)
+	commitVersion := atomic.AddInt64(&tx.enforcer.modelVersion, 1)
 
 	tx.committed = true
 	tx.enforcer.activeTransactions.Delete(tx.id)
 
-	return tx.notifyWatcher()
+	if err := tx.notifyWatcher(); err != nil {
+		tx.recordOutcome(WriteStatusCommitted, commitVersion, "watcher notification failed: "+err.Error())
+		return err
+	}
+	tx.recordOutcome(WriteStatusCommitted, commitVersion, "")
+	return nil
+}
+
+// recordOutcome appends an audit record for this transaction's final state.
+func (tx *Transaction) recordOutcome(status WriteStatus, commitVersion int64, reason string) {
+	tx.enforcer.journal.Append(WriteRecord{
+		TransactionID: tx.id,
+		BaseVersion:   tx.baseVersion,
+		CommitVersion: commitVersion,
+		Status:        status,
+		Operations:    tx.buffer.GetOperations(),
+		Reason:        reason,
+	})
+}
+
+// writerRecord returns a pointer to the record when one was found, otherwise
+// nil so the conflict error reports an unknown winner instead of a zero record.
+func writerRecord(found bool, record WriteRecord) *WriteRecord {
+	if !found {
+		return nil
+	}
+	return &record
 }
 
 // notifyWatcher tells other instances about the committed operations,
@@ -140,12 +199,11 @@ func (tx *Transaction) notifyWatcher() error {
 // Rollback rolls back the transaction.
 // This will rollback the database transaction and clear the transaction state.
 func (tx *Transaction) Rollback() error {
-	// Try to acquire the commit lock with timeout.
-	if !tryLockWithTimeout(&tx.enforcer.commitLock, tx.startTime, defaultLockTimeout) {
+	if !tryLockWithTimeout(&tx.enforcer.stateLock, tx.startTime, defaultLockTimeout) {
 		tx.enforcer.activeTransactions.Delete(tx.id)
 		return errors.New("transaction timeout: failed to acquire lock for rollback")
 	}
-	defer tx.enforcer.commitLock.Unlock()
+	defer tx.enforcer.stateLock.Unlock()
 
 	tx.mutex.Lock()
 	defer tx.mutex.Unlock()
@@ -164,6 +222,7 @@ func (tx *Transaction) Rollback() error {
 
 	tx.rolledBack = true
 	tx.enforcer.activeTransactions.Delete(tx.id)
+	tx.recordOutcome(WriteStatusRolledBack, 0, "")
 
 	return nil
 }
@@ -244,22 +303,11 @@ func (tx *Transaction) applyUpdateOperationToDatabase(adapter persist.Adapter, o
 	return nil
 }
 
-// applyOperationsToModel applies all buffered operations to the in-memory model.
-func (tx *Transaction) applyOperationsToModel() error {
-	// Build on the current model so that changes committed after this
-	// transaction began are kept.
-	newModel, err := tx.buffer.ApplyOperationsToModel(tx.enforcer.model)
-	if err != nil {
-		return err
-	}
-
-	// Replace the enforcer's model.
-	tx.enforcer.model = newModel
-	tx.enforcer.invalidateMatcherMap()
-
-	// Rebuild role links if necessary.
+// rebuildRoleLinksForCommit rebuilds the role links when the committed
+// operations touched grouping policies. The new model is already published by
+// the caller; a failure here triggers a model rollback there.
+func (tx *Transaction) rebuildRoleLinksForCommit() error {
 	if tx.enforcer.autoBuildRoleLinks {
-		// Check if any operations involved grouping policies.
 		operations := tx.buffer.GetOperations()
 		needRoleRebuild := false
 
@@ -271,9 +319,7 @@ func (tx *Transaction) applyOperationsToModel() error {
 		}
 
 		if needRoleRebuild {
-			if err := tx.enforcer.BuildRoleLinks(); err != nil {
-				return err
-			}
+			return tx.enforcer.BuildRoleLinks()
 		}
 	}
 
