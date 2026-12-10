@@ -24,8 +24,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/casbin/casbin/v3/permissioncache"
 	"github.com/casbin/casbin/v3/persist/cache"
 )
+
+// barrierDecisionCache is implemented by caches that can reject fills made
+// across an invalidation barrier.
+type barrierDecisionCache interface {
+	cache.Cache
+	BeginBarrier() uint64
+	StoreChecked(key string, value bool, tags []string, ttl time.Duration, barrier uint64) (bool, error)
+}
 
 // CachedEnforcer wraps Enforcer and provides decision cache.
 type CachedEnforcer struct {
@@ -93,9 +102,25 @@ func (e *CachedEnforcer) Enforce(rvals ...interface{}) (bool, error) {
 		return res, err
 	}
 
+	var barrierCache barrierDecisionCache
+	var barrier uint64
+	if candidate, ok := e.cache.(barrierDecisionCache); ok {
+		barrierCache = candidate
+		barrier = candidate.BeginBarrier()
+	}
+
 	res, err := e.Enforcer.Enforce(rvals...)
 	if err != nil {
 		return false, err
+	}
+
+	if barrierCache != nil {
+		tags := cachedDecisionTags(rvals)
+		if _, err := barrierCache.StoreChecked(key, res, tags, e.expireTime, barrier); err != nil &&
+			err != permissioncache.ErrStaleStore {
+			return res, err
+		}
+		return res, nil
 	}
 
 	err = e.setCachedResult(version, key, res, e.expireTime)
@@ -162,11 +187,22 @@ func (e *CachedEnforcer) SetCache(c cache.Cache) {
 
 func isConcurrentCache(c cache.Cache) bool {
 	switch c.(type) {
-	case *cache.ConcurrentCache, *cache.SyncCache:
+	case *cache.ConcurrentCache, *cache.SyncCache, *permissioncache.Cache:
 		return true
 	default:
 		return false
 	}
+}
+
+func cachedDecisionTags(params ...interface{}) []string {
+	if len(params) == 0 {
+		return nil
+	}
+	subject, ok := params[0].(string)
+	if !ok || subject == "" {
+		return nil
+	}
+	return []string{permissioncache.SubjectTag(subject)}
 }
 
 func (e *CachedEnforcer) getKey(params ...interface{}) (string, bool) {
