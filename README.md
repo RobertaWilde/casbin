@@ -59,6 +59,7 @@ Apache Casbin is a powerful and efficient open-source access control library for
 - [Policy management](#policy-management)
 - [Policy persistence](#policy-persistence)
 - [Policy consistence between multiple nodes](#policy-consistence-between-multiple-nodes)
+- [Atomic policy hot reload](#atomic-policy-hot-reload)
 - [Enforcer pooling](#enforcer-pooling)
 - [Role manager](#role-manager)
 - [Benchmarks](#benchmarks)
@@ -227,6 +228,49 @@ https://casbin.apache.org/docs/adapters
 https://casbin.apache.org/docs/watchers
 
 https://casbin.apache.org/docs/production-deployment
+
+## Atomic policy hot reload
+
+`HotReloadEnforcer` publishes fully prepared policy snapshots with an atomic pointer. Every `Enforce` call takes one snapshot and evaluates the complete request against that model, policy and role-link state; readers do not take the update lock, and an update that fails preparation never replaces the active snapshot.
+
+For an external policy source, change the file or database first and reload from the same constructor parameters:
+
+```go
+hot, err := casbin.NewHotReloadEnforcerFromParams("model.conf", "policy.csv")
+if err != nil {
+    panic(err)
+}
+
+allowed, err := hot.Enforce("alice", "data1", "read")
+
+// After the new policy has been committed to the adapter/file:
+snapshot, err := hot.Reload()
+if err != nil {
+    // hot.Current() still points to the last good snapshot.
+    return err
+}
+_ = snapshot.Version()
+```
+
+For an in-process transaction, clone the current snapshot and mutate the candidate before publication:
+
+```go
+_, err := hot.UpdatePolicy(func(e *casbin.Enforcer) error {
+    _, err := e.AddPolicy("alice", "data1", "read", "allow")
+    return err
+})
+if err != nil {
+    return err
+}
+
+previous, err := hot.Rollback()
+if err != nil {
+    return err
+}
+_ = previous.Version()
+```
+
+The default history retains the eight most recent previous snapshots. Use `WithHotReloadHistoryLimit` to change the retention bound or supply a custom `SnapshotBuilder` with `WithHotReloadBuilder`. The regression test `TestHotReloadThousandUpdatesNoSnapshotFlipOrAllowHole` runs eight concurrent readers through 1,000 alternating updates and checks every decision against the rules in its pinned snapshot; `TestHotReloadP99UnderThreeMilliseconds` measures the 1,000-role, 5,000-rule all-candidate path.
 
 ## Enforcer pooling
 
