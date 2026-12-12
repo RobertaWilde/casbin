@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid82199",
+  "B": "/home/dev/feedback/uid82199",
+  "sha": "7def9e5ef86beee9b15559aaec6db63be98a2af6",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "casbin",
+    "repo": "casbin",
+    "sha": "7def9e5ef86beee9b15559aaec6db63be98a2af6"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "casbin",
+    "cloneUrl": "https://github.com/RobertaWilde/casbin.git"
+  },
+  "at": "2026-12-11T23:26:52.003Z"
+}

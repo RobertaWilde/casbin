@@ -18,6 +18,7 @@
 package casbin
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,14 +30,19 @@ import (
 
 // CachedEnforcer wraps Enforcer and provides decision cache.
 type CachedEnforcer struct {
-	// cacheVersion is accessed atomically, so it stays first to be 64-bit aligned on 32-bit platforms.
-	cacheVersion uint64
 	*Enforcer
-	expireTime  time.Duration
-	cache       cache.Cache
-	enableCache int32
+	decisions   *decisionCache
+	backend     cache.Cache
 	locker      *sync.RWMutex
-	// concurrentCache reports whether cache is safe for concurrent use, so reading it needs no lock.
+	enableCache int32
+	// syncedPolicyVersion is the policy version already reflected by decisions.
+	// It is accessed atomically, so it stays first to be 64-bit aligned on
+	// 32-bit platforms.
+	syncedPolicyVersion uint64
+	expireTime          time.Duration
+	// concurrentCache reports whether the user-supplied backend is safe for
+	// concurrent use, so reading it needs no lock. The built-in decision cache
+	// is always concurrent-safe.
 	concurrentCache bool
 }
 
@@ -54,10 +60,9 @@ func NewCachedEnforcer(params ...interface{}) (*CachedEnforcer, error) {
 	}
 
 	e.enableCache = 1
-	e.cache, _ = cache.NewConcurrentCache(cache.DefaultConcurrentCacheSize)
-	e.concurrentCache = true
+	e.decisions = newDecisionCache(DefaultDecisionCacheSize)
 	e.locker = new(sync.RWMutex)
-	e.cacheVersion = e.getPolicyVersion()
+	e.syncedPolicyVersion = e.getPolicyVersion()
 	return e, nil
 }
 
@@ -68,6 +73,10 @@ func (e *CachedEnforcer) EnableCache(enableCache bool) {
 		enabled = 1
 	}
 	atomic.StoreInt32(&e.enableCache, enabled)
+}
+
+func (e *CachedEnforcer) ttl() time.Duration {
+	return e.expireTime
 }
 
 // Enforce decides whether a "subject" can access a "object" with the operation "action", input parameters are usually: (sub, obj, act).
@@ -82,30 +91,88 @@ func (e *CachedEnforcer) Enforce(rvals ...interface{}) (bool, error) {
 		return e.Enforcer.Enforce(rvals...)
 	}
 
-	version := e.getPolicyVersion()
-	if err := e.syncCacheVersion(version); err != nil {
-		return false, err
+	// Refresh the decision generation from the policy version first. A policy
+	// mutation bumps the version synchronously; advancing the generation here
+	// makes every decision cached under the old policy unreachable before the
+	// lookup below runs.
+	e.syncCacheGeneration()
+
+	if e.decisions != nil {
+		return e.enforceWithDecisionCache(key, rvals...)
+	}
+	return e.enforceWithBackendCache(key, rvals...)
+}
+
+// enforceWithDecisionCache serves the lock-free, generation-tagged fast path.
+func (e *CachedEnforcer) enforceWithDecisionCache(key string, rvals ...interface{}) (bool, error) {
+	generation := e.decisions.snapshotGeneration()
+	if value, hit := e.decisions.lookup(generation, key); hit {
+		return value, nil
 	}
 
-	if res, err := e.getCachedResult(key); err == nil {
-		return res, nil
-	} else if err != cache.ErrNoSuchKey {
-		return res, err
+	// A miss is a first-time request, an expired entry, or a generation change.
+	// Single-flight collapses concurrent misses onto one evaluation.
+	return e.decisions.doSingleFlight(key, func() (bool, error) {
+		// Re-check after acquiring the slot: a queued goroutine may find the
+		// entry already filled by the leader.
+		if value, hit := e.decisions.lookup(generation, key); hit {
+			return value, nil
+		}
+		result, err := e.Enforcer.Enforce(rvals...)
+		if err != nil {
+			return false, err
+		}
+		e.decisions.store(generation, key, result, e.ttl())
+		return result, nil
+	})
+}
+
+// enforceWithBackendCache keeps the user-supplied cache.Cache path working. It
+// mirrors the generation guarantee of the built-in cache and falls back to
+// strong enforcement when the backend returns an unexpected error.
+func (e *CachedEnforcer) enforceWithBackendCache(key string, rvals ...interface{}) (bool, error) {
+	if e.concurrentCache {
+		if result, err := e.backend.Get(key); err == nil {
+			return result, nil
+		} else if err != cache.ErrNoSuchKey {
+			return e.Enforcer.Enforce(rvals...)
+		}
+	} else {
+		e.locker.RLock()
+		result, err := e.backend.Get(key)
+		e.locker.RUnlock()
+		if err == nil {
+			return result, nil
+		} else if err != cache.ErrNoSuchKey {
+			return e.Enforcer.Enforce(rvals...)
+		}
 	}
 
-	res, err := e.Enforcer.Enforce(rvals...)
+	result, err := e.Enforcer.Enforce(rvals...)
 	if err != nil {
 		return false, err
 	}
-
-	err = e.setCachedResult(version, key, res, e.expireTime)
-	return res, err
+	if e.concurrentCache {
+		err = e.backend.Set(key, result, e.ttl())
+	} else {
+		e.locker.Lock()
+		err = e.backend.Set(key, result, e.ttl())
+		e.locker.Unlock()
+	}
+	if err != nil {
+		// Never fail an authorization because the cache could not be written.
+		return result, nil
+	}
+	return result, nil
 }
 
 func (e *CachedEnforcer) LoadPolicy() error {
 	if atomic.LoadInt32(&e.enableCache) != 0 {
-		if err := e.cache.Clear(); err != nil {
-			return err
+		e.invalidateDecisionCache()
+		if e.backend != nil {
+			if err := e.backend.Clear(); err != nil {
+				return fmt.Errorf("%w: %v", ErrCacheUnhealthy, err)
+			}
 		}
 	}
 	return e.Enforcer.LoadPolicy()
@@ -113,9 +180,9 @@ func (e *CachedEnforcer) LoadPolicy() error {
 
 func (e *CachedEnforcer) RemovePolicy(params ...interface{}) (bool, error) {
 	if atomic.LoadInt32(&e.enableCache) != 0 {
-		key, ok := e.getKey(params...)
-		if ok {
-			if err := e.cache.Delete(key); err != nil && err != cache.ErrNoSuchKey {
+		e.invalidateDecisionCache()
+		if key, ok := e.getKey(params...); ok && e.backend != nil {
+			if err := e.backend.Delete(key); err != nil && err != cache.ErrNoSuchKey {
 				return false, err
 			}
 		}
@@ -124,16 +191,18 @@ func (e *CachedEnforcer) RemovePolicy(params ...interface{}) (bool, error) {
 }
 
 func (e *CachedEnforcer) RemovePolicies(rules [][]string) (bool, error) {
-	if len(rules) != 0 {
-		if atomic.LoadInt32(&e.enableCache) != 0 {
+	if len(rules) != 0 && atomic.LoadInt32(&e.enableCache) != 0 {
+		e.invalidateDecisionCache()
+		if e.backend != nil {
 			for _, rule := range rules {
 				irule := make([]interface{}, len(rule))
 				for i, param := range rule {
 					irule[i] = param
 				}
-				key, _ := e.getKey(irule...)
-				if err := e.cache.Delete(key); err != nil && err != cache.ErrNoSuchKey {
-					return false, err
+				if key, ok := e.getKey(irule...); ok {
+					if err := e.backend.Delete(key); err != nil && err != cache.ErrNoSuchKey {
+						return false, err
+					}
 				}
 			}
 		}
@@ -141,22 +210,26 @@ func (e *CachedEnforcer) RemovePolicies(rules [][]string) (bool, error) {
 	return e.Enforcer.RemovePolicies(rules)
 }
 
-func (e *CachedEnforcer) getCachedResult(key string) (res bool, err error) {
-	if e.concurrentCache {
-		return e.cache.Get(key)
-	}
+// SetExpireTime sets how long a cached decision stays valid. Zero means a
+// decision only ages out on a policy change or explicit invalidation.
+func (e *CachedEnforcer) SetExpireTime(expireTime time.Duration) {
 	e.locker.Lock()
 	defer e.locker.Unlock()
-	return e.cache.Get(key)
-}
-
-func (e *CachedEnforcer) SetExpireTime(expireTime time.Duration) {
 	e.expireTime = expireTime
 }
 
-// SetCache replaces the decision cache. A cache that is not safe for concurrent use is only accessed under a lock.
+// SetCache replaces the decision cache with a user-supplied cache.Cache. A cache
+// that is not safe for concurrent use is only accessed under a lock. Passing nil
+// restores the built-in generation-tagged decision cache.
 func (e *CachedEnforcer) SetCache(c cache.Cache) {
-	e.cache = c
+	if c == nil {
+		e.backend = nil
+		e.decisions = newDecisionCache(DefaultDecisionCacheSize)
+		e.concurrentCache = false
+		return
+	}
+	e.backend = c
+	e.decisions = nil
 	e.concurrentCache = isConcurrentCache(c)
 }
 
@@ -173,11 +246,19 @@ func (e *CachedEnforcer) getKey(params ...interface{}) (string, bool) {
 	return GetCacheKey(params...)
 }
 
-// InvalidateCache deletes all the existing cached decisions.
+// InvalidateCache deletes all the existing cached decisions and advances the
+// generation, so a decision cached before this call can never be served again.
 func (e *CachedEnforcer) InvalidateCache() error {
-	e.locker.Lock()
-	defer e.locker.Unlock()
-	return e.cache.Clear()
+	e.invalidateDecisionCache()
+	if e.backend != nil {
+		e.locker.Lock()
+		err := e.backend.Clear()
+		e.locker.Unlock()
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCacheUnhealthy, err)
+		}
+	}
+	return nil
 }
 
 type cacheKeyPart struct {
@@ -227,42 +308,38 @@ func decimalLen(n int) int {
 // ClearPolicy clears all policy.
 func (e *CachedEnforcer) ClearPolicy() {
 	if atomic.LoadInt32(&e.enableCache) != 0 {
-		if err := e.cache.Clear(); err != nil {
-			// Logger has been removed - error is ignored
-			return
+		e.invalidateDecisionCache()
+		if e.backend != nil {
+			if err := e.backend.Clear(); err != nil {
+				return
+			}
 		}
 	}
 	e.Enforcer.ClearPolicy()
 }
 
-// syncCacheVersion drops all cached decisions when the policy has changed since they were cached.
-func (e *CachedEnforcer) syncCacheVersion(version uint64) error {
-	if version <= atomic.LoadUint64(&e.cacheVersion) {
-		return nil
+// syncCacheGeneration advances the decision generation whenever the policy
+// version moved past the version already reflected by the cached decisions.
+func (e *CachedEnforcer) syncCacheGeneration() {
+	if e.decisions == nil {
+		return
 	}
-
-	e.locker.Lock()
-	defer e.locker.Unlock()
-	if version <= e.cacheVersion {
-		return nil
+	target := e.getPolicyVersion()
+	if target <= atomic.LoadUint64(&e.syncedPolicyVersion) {
+		return
 	}
-	if err := e.cache.Clear(); err != nil {
-		return err
-	}
-	atomic.StoreUint64(&e.cacheVersion, version)
-	return nil
+	// Every missed version step is collapsed into one generation bump: all
+	// decisions older than target are equally invalid.
+	e.decisions.invalidate()
+	atomic.StoreUint64(&e.syncedPolicyVersion, target)
 }
 
-func (e *CachedEnforcer) setCachedResult(version uint64, key string, res bool, extra ...interface{}) error {
-	if e.concurrentCache {
-		e.locker.RLock()
-		defer e.locker.RUnlock()
-	} else {
-		e.locker.Lock()
-		defer e.locker.Unlock()
+// invalidateDecisionCache advances the generation and marks the current policy
+// version as reflected, so subsequent decisions are cached under the new
+// generation. The built-in invalidation is a single atomic add that cannot fail.
+func (e *CachedEnforcer) invalidateDecisionCache() {
+	if e.decisions != nil {
+		e.decisions.invalidate()
 	}
-	if version != e.cacheVersion {
-		return nil
-	}
-	return e.cache.Set(key, res, extra...)
+	atomic.StoreUint64(&e.syncedPolicyVersion, e.getPolicyVersion())
 }
